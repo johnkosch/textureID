@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Musical Texture ID</title>
+<style>
+  :root { color-scheme: light; --ink:#202633; --muted:#657084; --line:#d9dee7; --panel:#f5f7fa; --accent:#315da8; --good:#16734a; --bad:#b43b36; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:#eef1f5; color:var(--ink); font:16px/1.45 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+  main { width:min(680px, calc(100% - 28px)); margin:36px auto; }
+  .app { background:white; border:1px solid var(--line); border-radius:18px; padding:clamp(20px,4vw,34px); box-shadow:0 8px 30px #1c2b4410; }
+  h1 { margin:0; text-align:center; font-size:clamp(1.65rem,4vw,2.1rem); letter-spacing:-.03em; }
+  .sub { color:var(--muted); text-align:center; margin:7px 0 25px; }
+  .exercise { border:1px solid var(--line); background:var(--panel); border-radius:14px; padding:20px; text-align:center; margin-bottom:18px; }
+  .exercise .number { color:var(--muted); font-size:.9rem; }
+  .music { font-size:2.2rem; margin:7px 0 2px; }
+  .details { color:var(--muted); font-size:.9rem; }
+  button { font:inherit; cursor:pointer; border-radius:11px; border:1px solid var(--line); padding:13px 15px; background:white; color:var(--ink); font-weight:650; transition:background .15s,border-color .15s,transform .05s; }
+  button:active { transform:translateY(1px); }
+  button:focus-visible { outline:3px solid #8eb5ff; outline-offset:2px; }
+  button:disabled { opacity:.55; cursor:default; }
+  .play { width:100%; background:var(--accent); color:white; border-color:var(--accent); margin-bottom:24px; }
+  .play:hover:not(:disabled) { background:#264b8b; }
+  h2 { font-size:1.05rem; margin:0 0 12px; }
+  .answers { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; }
+  .answers button { min-height:62px; }
+  .answers button:hover:not(:disabled) { border-color:var(--accent); background:#f4f7fd; }
+  .answers button.chosen.correct { border-color:var(--good); background:#edf8f1; color:var(--good); }
+  .answers button.chosen.incorrect { border-color:var(--bad); background:#fff1f0; color:var(--bad); }
+  .feedback { min-height:52px; margin:16px 0 6px; padding:12px 14px; border-radius:10px; background:var(--panel); color:var(--muted); text-align:center; }
+  .feedback.good { color:var(--good); background:#edf8f1; }
+  .feedback.bad { color:var(--bad); background:#fff1f0; }
+  .next { width:100%; margin-top:10px; }
+  .foot { text-align:center; color:var(--muted); font-size:.82rem; margin:17px 0 0; }
+  @media (max-width:480px) { .answers { grid-template-columns:1fr; } .answers button { min-height:50px; } main { margin:14px auto; } }
+</style>
+</head>
+<body>
+<main>
+  <section class="app" aria-labelledby="title">
+    <h1 id="title">Musical Texture ID</h1>
+    <p class="sub">Listen to the example. Identify the musical texture.</p>
+
+    <div class="exercise">
+      <div class="number" id="exerciseNumber">Exercise 1</div>
+      <div class="music" aria-hidden="true">♫</div>
+      <div class="details">Two measures · C major · 4/4</div>
+    </div>
+
+    <button class="play" id="playButton" type="button">▶&nbsp; Play Example</button>
+
+    <h2>What texture do you hear?</h2>
+    <div class="answers" role="group" aria-label="Choose the musical texture">
+      <button type="button" data-answer="monophonic">Monophonic</button>
+      <button type="button" data-answer="homophonic">Homophonic</button>
+      <button type="button" data-answer="polyphonic">Polyphonic</button>
+    </div>
+
+    <div class="feedback" id="feedback" role="status" aria-live="polite">Choose an answer after listening.</div>
+    <button class="next" id="nextButton" type="button">New Exercise</button>
+    <p class="foot">You can replay the example as often as you like.</p>
+    <p class="foot">Piano samples: Salamander Grand Piano V3 by Alexander Holm · CC BY 3.0</p>
+  </section>
+</main>
+
+<script>
+(() => {
+  "use strict";
+
+  const audioContextClass = window.AudioContext || window.webkitAudioContext;
+  let audioContext = null;
+  let current = null;
+  let exerciseCount = 0;
+  let answered = false;
+  let playbackToken = 0;
+  const activeAudioNodes = new Set();
+  // Remember the two most recently generated textures so no texture can
+  // appear three exercises in a row.
+  const recentTextures = [];
+
+  const playButton = document.getElementById("playButton");
+  const nextButton = document.getElementById("nextButton");
+  const feedback = document.getElementById("feedback");
+  const numberLabel = document.getElementById("exerciseNumber");
+  const answerButtons = [...document.querySelectorAll("[data-answer]")];
+
+  const names = ["C","D","E","F","G","A","B"];
+  const midiFor = (letter, octave) => 12 * (octave + 1) + ({C:0,D:2,E:4,F:5,G:7,A:9,B:11}[letter]);
+  const pitchClass = midi => midi % 12;
+  const rand = n => Math.floor(Math.random() * n);
+  const choose = arr => arr[rand(arr.length)];
+
+  // Each bar is filled independently with quarter notes (2 eighth slots)
+  // and eighth notes (1 slot), so every bar totals exactly four beats.
+  function makeMelody(texture) {
+    // Build the rhythm first, then create a C-major melody.
+    // Stepwise motion is freely available; the only permitted leaps are
+    // between adjacent C-major triad tones: C-E, E-G, and G-C, either way.
+    // The first and final notes are always C5.
+    const events = [];
+    for (let bar = 0; bar < 2; bar++) {
+      let slot = 0;
+      while (slot < 8) {
+        // All textures use the same randomized quarter/eighth-note melody rhythm.
+        const duration = (slot <= 6 && Math.random() < 0.48) ? 2 : 1;
+        events.push({ start:bar * 8 + slot, duration });
+        slot += duration;
+      }
+    }
+
+    const scale = ["C","D","E","F","G","A","B"];
+    const midiByLetter = Object.fromEntries(
+      scale.map(letter => [letter, midiFor(letter, 5)])
+    );
+    const leapPairs = new Set(["C-E","E-C","E-G","G-E","G-C","C-G"]);
+
+    function validMove(from, to) {
+      const fromIndex = scale.indexOf(from);
+      const toIndex = scale.indexOf(to);
+      const distance = Math.abs(fromIndex - toIndex);
+      if (distance === 1) return true; // Stepwise motion.
+      return leapPairs.has(`${from}-${to}`);
+    }
+
+    let previous = "C";
+    events.forEach((event, index) => {
+      let next;
+      if (index === 0 || index === events.length - 1) {
+        next = "C";
+      } else {
+        let candidates = scale.filter(letter => validMove(previous, letter));
+        // Ensure the penultimate pitch can resolve to the required final C.
+        if (index === events.length - 2) {
+          candidates = candidates.filter(letter => validMove(letter, "C"));
+        }
+        next = choose(candidates);
+      }
+      event.letter = next;
+      event.midi = midiByLetter[next];
+      previous = next;
+    });
+
+    return events;
+  }
+
+  function chordFor(midi) {
+    const pc = pitchClass(midi);
+    // C/E -> I; F/A -> IV; G/B/D -> V.
+    if (pc === 0 || pc === 4) return "I";
+    if (pc === 5 || pc === 9) return "IV";
+    return "V";
+  }
+
+  function makeHomophonic(melody) {
+    // Open, widely spaced voicings. The melody sits in octave 5;
+    // all three chord tones remain below it, with the upper chord tone
+    // high enough to avoid a muddy cluster in the bass.
+    const voicings = {
+      I:  [48, 55, 64], // C3 G3 E4
+      IV: [53, 60, 69], // F3 C4 A4
+      V:  [55, 62, 71]  // G3 D4 B4
+    };
+    const voices = [[], [], []];
+    melody.forEach(event => {
+      const chord = voicings[chordFor(event.midi)];
+      chord.forEach((midi, index) => {
+        voices[index].push({ start:event.start, duration:event.duration, midi });
+      });
+    });
+    return voices;
+  }
+
+  function makePolyphonic(melody) {
+    const trebleAttacks = new Set(melody.map(e => e.start));
+    const trebleBySlot = new Map(melody.map(e => [e.start, e]));
+    const bass = [];
+    let previousTrebleAttackAlsoHadBass = false;
+    const scale = ["C","D","E","F","G","A","B"];
+    const scaleSemitones = [0,2,4,5,7,9,11];
+
+    function noteInfo(midi) {
+      const pc = pitchClass(midi);
+      const scaleIndex = scaleSemitones.indexOf(pc);
+      return { letter: scale[scaleIndex], octave: Math.floor(midi / 12) - 1 };
+    }
+
+    function staffPosition(note) {
+      return note.octave * 7 + scale.indexOf(note.letter);
+    }
+
+    function validBassMove(fromMidi, toMidi) {
+      const from = noteInfo(fromMidi);
+      const to = noteInfo(toMidi);
+      const staffDistance = Math.abs(staffPosition(to) - staffPosition(from));
+      if (staffDistance === 1) return true;
+
+      const pair = [from.letter, to.letter].sort().join("-");
+      const permittedLeap = (
+        (pair === "C-E" && staffDistance === 2) ||
+        (pair === "E-G" && staffDistance === 2) ||
+        (pair === "C-G" && staffDistance === 4)
+      );
+      return permittedLeap;
+    }
+
+    function preferredPitchesBelow(trebleMidi) {
+      const treble = noteInfo(trebleMidi);
+      const position = staffPosition(treble);
+      const preferred = new Set();
+      // A third, fifth, or sixth below, measured diatonically.
+      for (const steps of [2, 4, 5]) {
+        const targetPosition = position - steps;
+        const octave = Math.floor(targetPosition / 7);
+        const letter = scale[(targetPosition % 7 + 7) % 7];
+        preferred.add(midiFor(letter, octave));
+      }
+      return preferred;
+    }
+
+    const attackSlots = [];
+    for (let slot = 0; slot < 16; slot++) {
+      const isTrebleAttack = trebleAttacks.has(slot);
+      let attack = !isTrebleAttack;
+      if (isTrebleAttack) {
+        attack = Math.random() < 0.5 && !previousTrebleAttackAlsoHadBass;
+        previousTrebleAttackAlsoHadBass = attack;
+      }
+      if (attack) attackSlots.push(slot);
+    }
+
+    let previousMidi = midiFor("C", 3);
+
+    attackSlots.forEach((slot, index) => {
+      const isFirst = index === 0;
+      const isLast = index === attackSlots.length - 1;
+      const trebleEvent = trebleBySlot.get(slot);
+      let candidates = [];
+
+      for (let octave = 2; octave <= 3; octave++) {
+        for (const letter of scale) {
+          const midi = midiFor(letter, octave);
+          if (isFirst) {
+            if (letter === "C" && octave === 3) candidates.push(midi);
+          } else if (isLast) {
+            if (letter === "C" && octave === 3 && validBassMove(previousMidi, midi)) {
+              candidates.push(midi);
+            }
+          } else if (validBassMove(previousMidi, midi)) {
+            const penultimate = index === attackSlots.length - 2;
+            if (!penultimate || validBassMove(midi, midiFor("C", 3))) {
+              candidates.push(midi);
+            }
+          }
+        }
+      }
+
+      if (trebleEvent && !isFirst && !isLast) {
+        const preferred = preferredPitchesBelow(trebleEvent.midi);
+        const consonantCandidates = candidates.filter(midi => preferred.has(midi));
+        if (consonantCandidates.length) candidates = consonantCandidates;
+      }
+
+      // Avoid octave/register jumps; all retained candidates already obey
+      // the same stepwise/approved-leap rule as the treble melody.
+      const nearRegister = candidates.filter(midi => Math.abs(midi - previousMidi) <= 7);
+      if (nearRegister.length) candidates = nearRegister;
+
+      const selected = isFirst || isLast ? candidates[0] : choose(candidates);
+      bass.push({ start: slot, duration: 1, midi: selected });
+      previousMidi = selected;
+    });
+
+    return bass;
+  }
+
+  function generateExercise() {
+    // Select the texture first because it determines the melody's rhythm.
+    // If the last two were identical, exclude that texture for this exercise.
+    const textures = ["monophonic","homophonic","polyphonic"];
+    const lastTwoMatch = recentTextures.length === 2 &&
+      recentTextures[0] === recentTextures[1];
+    const available = lastTwoMatch
+      ? textures.filter(texture => texture !== recentTextures[1])
+      : textures;
+    const texture = choose(available);
+    recentTextures.push(texture);
+    if (recentTextures.length > 2) recentTextures.shift();
+
+    const melody = makeMelody(texture);
+    let parts;
+
+    if (texture === "monophonic") {
+      parts = [
+        melody.map(e => ({...e, midi:e.midi})),
+        melody.map(e => ({...e, midi:e.midi - 12}))
+      ];
+    } else if (texture === "homophonic") {
+      parts = [melody, ...makeHomophonic(melody)];
+    } else {
+      parts = [melody, makePolyphonic(melody)];
+    }
+
+    return { texture, parts };
+  }
+
+  function getAudioContext() {
+    if (!audioContext) audioContext = new audioContextClass();
+    if (audioContext.state === "suspended") audioContext.resume();
+    return audioContext;
+  }
+
+  const pianoBuffers = new Map();
+  const pianoSampleRoots = [
+    { midi:48, url:"https://tonejs.github.io/audio/salamander/C3.mp3" },
+    { midi:60, url:"https://tonejs.github.io/audio/salamander/C4.mp3" },
+    { midi:72, url:"https://tonejs.github.io/audio/salamander/C5.mp3" }
+  ];
+  let pianoLoadPromise = null;
+  let pianoLoadFailed = false;
+
+  async function loadPianoSamples() {
+    if (pianoLoadPromise) return pianoLoadPromise;
+    pianoLoadPromise = (async () => {
+      const ctx = getAudioContext();
+      await Promise.all(pianoSampleRoots.map(async root => {
+        const response = await fetch(root.url);
+        if (!response.ok) throw new Error("Could not load piano sample");
+        const bytes = await response.arrayBuffer();
+        const buffer = await ctx.decodeAudioData(bytes);
+        pianoBuffers.set(root.midi, buffer);
+      }));
+    })().catch(error => {
+      pianoLoadFailed = true;
+      console.warn("Piano samples could not be loaded; using a synthesized fallback.", error);
+    });
+    return pianoLoadPromise;
+  }
+
+  function nearestPianoRoot(midi) {
+    return pianoSampleRoots.reduce((best, root) =>
+      Math.abs(root.midi - midi) < Math.abs(best.midi - midi) ? root : best
+    );
+  }
+
+  function playFallbackNote(midi, startTime, duration, voiceIndex, texture) {
+    // A quiet, short fallback in case the external samples cannot be reached.
+    const ctx = audioContext;
+    const frequency = 440 * Math.pow(2, (midi - 69) / 12);
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "triangle";
+    osc.frequency.setValueAtTime(frequency, startTime);
+    const level = texture === "homophonic"
+      ? (voiceIndex === 0 ? 0.10 : 0.085)
+      : (voiceIndex === 0 ? 0.09 : 0.065);
+    gain.gain.setValueAtTime(0.0001, startTime);
+    gain.gain.linearRampToValueAtTime(level, startTime + 0.008);
+    gain.gain.exponentialRampToValueAtTime(0.0001, startTime + Math.max(0.18, duration + 0.3));
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.onended = () => activeAudioNodes.delete(osc);
+    activeAudioNodes.add(osc);
+    osc.start(startTime);
+    osc.stop(startTime + Math.max(0.2, duration + 0.35));
+  }
+
+  function playNote(midi, startTime, duration, voiceIndex, texture) {
+    if (pianoLoadFailed || pianoBuffers.size === 0) {
+      playFallbackNote(midi, startTime, duration, voiceIndex, texture);
+      return;
+    }
+    const ctx = audioContext;
+    const root = nearestPianoRoot(midi);
+    const buffer = pianoBuffers.get(root.midi);
+    if (!buffer) {
+      playFallbackNote(midi, startTime, duration, voiceIndex, texture);
+      return;
+    }
+
+    const source = ctx.createBufferSource();
+    const gain = ctx.createGain();
+    source.buffer = buffer;
+    source.playbackRate.setValueAtTime(Math.pow(2, (midi - root.midi) / 12), startTime);
+
+    // Melody is prominent; accompaniment is softer but remains clearly audible.
+    // Bring the homophonic chord tones forward: three lower voices should
+    // read as a clearly audible chord, not disappear beneath the melody.
+    const level = texture === "homophonic"
+      ? (voiceIndex === 0 ? 0.42 : 0.40)
+      : (voiceIndex === 0 ? 0.48 : 0.34);
+    gain.gain.setValueAtTime(level, startTime);
+    gain.gain.setTargetAtTime(0.0001, startTime + Math.max(0.16, duration * 0.72), 0.62);
+
+    source.connect(gain);
+    gain.connect(ctx.destination);
+    source.onended = () => activeAudioNodes.delete(source);
+    activeAudioNodes.add(source);
+    source.start(startTime);
+    source.stop(startTime + Math.max(1.1, duration + 0.9));
+  }
+
+  async function playExample() {
+    if (!audioContextClass) {
+      feedback.textContent = "Audio playback is not supported in this browser.";
+      feedback.className = "feedback bad";
+      return;
+    }
+    const token = ++playbackToken;
+    const ctx = getAudioContext();
+    await ctx.resume();
+    playButton.disabled = true;
+    playButton.textContent = "Loading piano…";
+    await loadPianoSamples();
+
+    // About 60% of the previous playback speed: lengthen each beat.
+    const secondsPerBeat = 0.48 / 0.60;
+    const secondsPerEighth = secondsPerBeat / 2;
+    const startAt = ctx.currentTime + 0.08;
+
+    current.parts.forEach((part, voiceIndex) => {
+      part.forEach(event => {
+        const start = startAt + event.start * secondsPerEighth;
+        const duration = event.duration * secondsPerEighth * 0.94;
+        playNote(event.midi, start, duration, voiceIndex, current.texture);
+      });
+    });
+
+    playButton.textContent = pianoLoadFailed ? "♫ Playing example…" : "♫ Playing piano…";
+    const totalMs = 16 * secondsPerEighth * 1000 + 150;
+    window.setTimeout(() => {
+      if (token !== playbackToken) return;
+      playButton.disabled = false;
+      playButton.textContent = "▶  Play Example";
+    }, totalMs);
+  }
+
+  function resetAnswerUI() {
+    answered = false;
+    answerButtons.forEach(button => {
+      button.disabled = false;
+      button.classList.remove("chosen","correct","incorrect");
+      button.setAttribute("aria-pressed","false");
+    });
+    feedback.className = "feedback";
+    feedback.textContent = "Choose an answer after listening.";
+  }
+
+  function newExercise() {
+    playbackToken++;
+    // Stop both currently sounding notes and notes already scheduled for later.
+    const ctx = audioContext;
+    if (ctx) {
+      for (const node of activeAudioNodes) {
+        try { node.stop(ctx.currentTime); } catch (error) {}
+      }
+      activeAudioNodes.clear();
+    }
+    current = generateExercise();
+    exerciseCount++;
+    numberLabel.textContent = `Exercise ${exerciseCount}`;
+    playButton.disabled = false;
+    playButton.textContent = "▶  Play Example";
+    resetAnswerUI();
+  }
+
+  function submitAnswer(answer, button) {
+    if (answered) return;
+    answered = true;
+    const correct = answer === current.texture;
+    answerButtons.forEach(item => {
+      item.disabled = true;
+      item.setAttribute("aria-pressed", item === button ? "true" : "false");
+    });
+    button.classList.add("chosen", correct ? "correct" : "incorrect");
+    feedback.className = `feedback ${correct ? "good" : "bad"}`;
+    feedback.textContent = correct
+      ? "Correct! You identified the texture."
+      : `Not quite. The correct answer is ${current.texture}.`;
+  }
+
+  playButton.addEventListener("click", playExample);
+  nextButton.addEventListener("click", newExercise);
+  answerButtons.forEach(button => {
+    button.addEventListener("click", () => submitAnswer(button.dataset.answer, button));
+  });
+
+  newExercise();
+})();
+</script>
+</body>
+</html>
